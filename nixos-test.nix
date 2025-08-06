@@ -46,5 +46,9 @@ testers.runNixOSTest {
     out = machine.succeed("PATH=${bash}/bin ${bashShebang}")
     print(out)
     assert out == "OK\n"
+
+    out = machine.succeed("ENVFS_RESOLVE_ALWAYS=1 ls -la /usr/bin/env")
+    print(out)
+
   '';
 }

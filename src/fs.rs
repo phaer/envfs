@@ -1,6 +1,6 @@
 use concurrent_hashmap::ConcHashMap;
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyStatfs,
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyOpen, ReplyEntry, ReplyStatfs,
     ReplyXattr, Request,
 };
 use libc::{endmntent, getmntent, setmntent, FILE};
@@ -11,6 +11,7 @@ use nix::mount::mount;
 use nix::unistd::{self, Pid};
 use simple_error::try_with;
 use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{CStr, CString};
 use std::ffi::{OsStr, OsString};
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
+
 
 use crate::result::Result;
 use crate::setrlimit::{setrlimit, Rlimit};
@@ -72,6 +74,7 @@ pub struct EnvFs {
     inode_counter: Arc<RwLock<InodeCounter>>,
     fallback_paths: Arc<Vec<PathBuf>>,
     mountpoints: Vec<PathBuf>,
+    file_handles: Arc<RwLock<BTreeMap<u64, File>>>,
 }
 
 fn open_mntent(path: &str) -> Result<*mut FILE> {
@@ -139,6 +142,7 @@ impl EnvFs {
             })),
             fallback_paths: Arc::new(fallback_paths.to_vec()),
             mountpoints: vec![],
+            file_handles: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
 
@@ -172,6 +176,7 @@ impl EnvFs {
             inode_counter: Arc::clone(&self.inode_counter),
             fallback_paths: Arc::clone(&self.fallback_paths),
             mountpoints: mountpoints.to_vec(),
+            file_handles: Arc::clone(&self.file_handles)
         };
 
         let session = try_with!(
@@ -237,26 +242,28 @@ macro_rules! tryfuse {
     };
 }
 
-fn symlink_attr(ino: u64) -> FileAttr {
-    FileAttr {
-        ino,
-        size: 0,
-        blocks: 0,
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
-        crtime: UNIX_EPOCH,
-        uid: 0,
-        gid: 0,
-        perm: 777,
-        kind: FileType::Symlink,
-        nlink: 1,
-        rdev: 0,
-        blksize: 0,
-        // Flags (OS X only, see chflags(2))
-        flags: 0,
-    }
-}
+// fn symlink_attr(ino: u64) -> FieAttr {
+//     FileAttr {
+//         ino,
+//         size: 0,
+//         blocks: 0,
+//         atime: UNIX_EPOCH,
+//         mtime: UNIX_EPOCH,
+//         ctime: UNIX_EPOCH,
+//         crtime: UNIX_EPOCH,
+//         uid: 0,
+//         gid: 0,
+//         perm: 777,
+//         kind: FileType::Symlink,
+//         nlink: 1,
+//         rdev: 0,
+//         blksize: 0,
+//         // Flags (OS X only, see chflags(2))
+//         flags: 0,
+//     }
+// }
+
+
 
 fn _which<P1, P2>(path: &Path, exe_name: P1, mountpoints: &[P2]) -> Option<PathBuf>
 where
@@ -541,7 +548,32 @@ impl Filesystem for EnvFs {
             Some(path) => {
                 let (next_number, generation) = self.next_inode_number();
 
-                let attr = symlink_attr(next_number);
+                // let attr = symlink_attr(next_number);
+                let metadata = match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        reply.error(ENOENT);
+                        return;
+                    }
+                };
+                let attr = FileAttr {
+                    ino: next_number,
+                    size: metadata.len(),
+                    blocks: metadata.blocks(),
+                    atime: UNIX_EPOCH + Duration::from_secs(metadata.atime() as u64),
+                    mtime: UNIX_EPOCH + Duration::from_secs(metadata.mtime() as u64),
+                    ctime: UNIX_EPOCH + Duration::from_secs(metadata.ctime() as u64),
+                    crtime: UNIX_EPOCH,
+                    kind: FileType::RegularFile,
+                    perm: metadata.mode() as u16,
+                    nlink: metadata.nlink() as u32,
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                    rdev: 0,
+                    blksize: metadata.blksize() as u32,
+                    flags: 0,
+                };
+
 
                 let inode = Arc::new(Inode {
                     name: PathBuf::from(name),
@@ -564,8 +596,31 @@ impl Filesystem for EnvFs {
             reply.attr(&TTL, &ROOT_DIR_ATTR);
             return;
         }
-        tryfuse!(self.inode(ino), reply);
-        reply.attr(&TTL, &symlink_attr(ino));
+        let inode = tryfuse!(self.inode(ino), reply);
+        match fs::metadata(&inode.path) {
+            Ok(metadata) => {
+                let attr = FileAttr {
+                    ino,
+                    size: metadata.len(),
+                    blocks: metadata.blocks(),
+                    atime: UNIX_EPOCH + Duration::from_secs(metadata.atime() as u64),
+                    mtime: UNIX_EPOCH + Duration::from_secs(metadata.mtime() as u64),
+                    ctime: UNIX_EPOCH + Duration::from_secs(metadata.ctime() as u64),
+                    crtime: UNIX_EPOCH,
+                    kind: FileType::RegularFile,
+                    perm: metadata.mode() as u16,
+                    nlink: metadata.nlink() as u32,
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                    rdev: 0,
+                    blksize: metadata.blksize() as u32,
+                    flags: 0,
+                };
+                reply.attr(&TTL, &attr);
+            }
+            Err(_) => reply.error(ENOENT),
+        }
+        // reply.attr(&TTL, &symlink_attr(ino));
     }
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
@@ -597,6 +652,38 @@ impl Filesystem for EnvFs {
             }
         }
         reply.ok();
+    }
+
+
+    fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let inode = tryfuse!(self.inode(ino), reply);
+        match File::open(&inode.path) {
+            Ok(file) => {
+                let fh = inode.path.as_os_str().as_bytes().as_ptr() as u64; // simplistic handle
+                self.file_handles.write().unwrap().insert(fh, file);
+                reply.opened(fh, 0);
+            }
+            Err(_) => reply.error(ENOENT),
+        }
+    }
+
+    fn read(&mut self, _req: &Request, _ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyData) {
+        let mut handles = self.file_handles.write().unwrap();
+        if let Some(file) = handles.get_mut(&fh) {
+            let mut buf = vec![0; size as usize];
+            if file.seek(SeekFrom::Start(offset as u64)).is_ok() {
+                match file.read(&mut buf) {
+                    Ok(n) => {
+                        reply.data(&buf[..n]);
+                    }
+                    Err(_) => reply.error(ENOENT),
+                }
+            } else {
+                reply.error(ENOENT);
+            }
+        } else {
+            reply.error(ENOENT);
+        }
     }
 
     fn forget(&mut self, _req: &Request, ino: u64, nlookup: u64) {
@@ -632,23 +719,23 @@ impl Filesystem for EnvFs {
         reply.error(ENODATA);
     }
 
-    fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
-        let inode = tryfuse!(self.inode(ino), reply);
-        let pid = Pid::from_raw(req.pid() as i32);
-        if inode.pid != pid {
-            // unlikely
-            match resolve_target(pid, &inode.name, &self.fallback_paths, &self.mountpoints) {
-                Some(target) => {
-                    reply.data(target.as_os_str().as_bytes());
-                    return;
-                }
-                None => {
-                    reply.error(ENOENT);
-                    return;
-                }
-            }
-        }
-        let data = inode.path.as_os_str().as_bytes();
-        reply.data(data);
-    }
+    // fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
+    //     let inode = tryfuse!(self.inode(ino), reply);
+    //     let pid = Pid::from_raw(req.pid() as i32);
+    //     if inode.pid != pid {
+    //         // unlikely
+    //         match resolve_target(pid, &inode.name, &self.fallback_paths, &self.mountpoints) {
+    //             Some(target) => {
+    //                 reply.data(target.as_os_str().as_bytes());
+    //                 return;
+    //             }
+    //             None => {
+    //                 reply.error(ENOENT);
+    //                 return;
+    //             }
+    //         }
+    //     }
+    //     let data = inode.path.as_os_str().as_bytes();
+    //     reply.data(data);
+    // }
 }
